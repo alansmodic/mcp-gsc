@@ -5,7 +5,10 @@ import os
 import json
 import sys
 import shutil
-from datetime import datetime, timedelta
+import time
+from collections import deque
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 # Fail loudly on unsupported Python. The mcp/FastMCP dependency requires 3.11+.
 # On Python 3.10 or older the server dies during import, and when it is launched
@@ -37,6 +40,7 @@ logging.getLogger("googleapiclient.discovery_cache").setLevel(logging.ERROR)
 
 # MCP
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
 
 mcp = FastMCP("gsc-server")
 
@@ -46,7 +50,9 @@ def _expand_path(path: Optional[str]) -> Optional[str]:
     This lets users write ``GSC_CREDENTIALS_PATH=~/creds.json`` or
     ``GSC_CREDENTIALS_PATH=$HOME/creds.json`` without hitting silent lookup failures.
     """
-    if not path:
+    # An MCPB host leaves "${user_config.<key>}" in place when an optional field
+    # has no value; that means "not set", not a file name.
+    if not path or path.startswith("${user_config."):
         return None
     return os.path.expandvars(os.path.expanduser(path))
 
@@ -55,6 +61,9 @@ def _expand_path(path: Optional[str]) -> Optional[str]:
 # First check if GSC_CREDENTIALS_PATH environment variable is set
 # Then try looking in the script directory and current working directory as fallbacks
 GSC_CREDENTIALS_PATH = _expand_path(os.environ.get("GSC_CREDENTIALS_PATH"))
+# Raw service account JSON, for hosts that inline file contents (e.g. OpenCode's
+# {file:...}) instead of passing a path. Takes precedence over the file paths.
+GSC_CREDENTIALS_JSON = os.environ.get("GSC_CREDENTIALS") or None
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 POSSIBLE_CREDENTIAL_PATHS = [
     GSC_CREDENTIALS_PATH,  # First try the environment variable if set
@@ -72,12 +81,43 @@ GSC_OAUTH_CLIENT_SECRETS_FILE_EXPLICIT = OAUTH_CLIENT_SECRETS_FILE is not None
 if not OAUTH_CLIENT_SECRETS_FILE:
     OAUTH_CLIENT_SECRETS_FILE = os.path.join(SCRIPT_DIR, "client_secrets.json")
 
+# Raw OAuth client secrets JSON (alternative to the file path above).
+# Lets hosts that inline file contents at config load time ({file:...} substitution)
+# supply client secrets without a path. Wins when both are set.
+GSC_OAUTH_CLIENT_SECRETS_JSON = os.environ.get("GSC_OAUTH_CLIENT_SECRETS") or None
+
 # Token file path for storing OAuth tokens.
 # Stored in the user config directory so it survives uvx updates (which replace SCRIPT_DIR).
 # Override with GSC_CONFIG_DIR env var for Docker/power users.
+_CONFIG_DIR_EXPLICIT = bool(os.environ.get("GSC_CONFIG_DIR"))
 _CONFIG_DIR = os.environ.get("GSC_CONFIG_DIR") or user_config_dir("mcp-gsc")
-os.makedirs(_CONFIG_DIR, exist_ok=True)
+os.makedirs(_CONFIG_DIR, mode=0o700, exist_ok=True)
 TOKEN_FILE = os.path.join(_CONFIG_DIR, "token.json")
+# One JSON line per attempted write (including dry runs and blocked calls).
+WRITES_LOG = os.path.join(_CONFIG_DIR, "writes.log")
+
+
+def _chmod_private(path: str, mode: int) -> None:
+    """Best-effort permission tightening (a no-op beyond read-only on Windows)."""
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _write_token(creds) -> None:
+    """Save OAuth credentials readable by the current user only (issue #70).
+
+    Written to a 0600 temp file and renamed over TOKEN_FILE, so the refresh token
+    is never world-readable, not even briefly, and a crash cannot leave half a file.
+    """
+    tmp = TOKEN_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as token:
+        token.write(creds.to_json())
+    _chmod_private(tmp, 0o600)
+    os.replace(tmp, TOKEN_FILE)
+
 
 # Silently migrate token from old location (SCRIPT_DIR) on first run after upgrade.
 # Existing users never need to re-authenticate.
@@ -85,12 +125,24 @@ _OLD_TOKEN = os.path.join(SCRIPT_DIR, "token.json")
 if os.path.exists(_OLD_TOKEN) and not os.path.exists(TOKEN_FILE):
     shutil.move(_OLD_TOKEN, TOKEN_FILE)
 
+# Tokens written by 0.4.x and earlier were created with the default umask (often 0644).
+# A GSC_CONFIG_DIR may be a shared or mounted folder, so only our own default dir is chmodded.
+if not _CONFIG_DIR_EXPLICIT:
+    _chmod_private(_CONFIG_DIR, 0o700)
+for _private_file in (TOKEN_FILE, WRITES_LOG):
+    if os.path.exists(_private_file):
+        _chmod_private(_private_file, 0o600)
+
 # Environment variable to skip OAuth authentication
 SKIP_OAUTH = os.environ.get("GSC_SKIP_OAUTH", "").lower() in ("true", "1", "yes")
 
 # Safety flag for destructive operations (add_site, delete_site, delete_sitemap).
 # Default is false — set GSC_ALLOW_DESTRUCTIVE=true to enable these tools.
 ALLOW_DESTRUCTIVE = os.environ.get("GSC_ALLOW_DESTRUCTIVE", "false").lower() in ("true", "1", "yes")
+
+# Non-destructive writes (submit_sitemap). Lets a deployment submit sitemaps without
+# also enabling add_site/delete_site/delete_sitemap. GSC_ALLOW_DESTRUCTIVE implies it.
+ALLOW_WRITE = ALLOW_DESTRUCTIVE or os.environ.get("GSC_ALLOW_WRITE", "false").lower() in ("true", "1", "yes")
 
 # Data state for search analytics queries.
 # "all"   → includes fresh/unconfirmed data, matches the GSC dashboard (default)
@@ -111,7 +163,33 @@ DATA_STATE = _raw_data_state
 # (see issue #56), so keep this aligned with what the enabled tools really need.
 READONLY_SCOPES = ["https://www.googleapis.com/auth/webmasters.readonly"]
 WRITE_SCOPES = ["https://www.googleapis.com/auth/webmasters"]
-SCOPES = WRITE_SCOPES if ALLOW_DESTRUCTIVE else READONLY_SCOPES
+SCOPES = WRITE_SCOPES if ALLOW_WRITE else READONLY_SCOPES
+
+def _redact(value: str, limit: int = 120) -> str:
+    """Shorten a value for error messages, so a mistyped or wrongly substituted
+    credential (e.g. a whole service account JSON) is not echoed into client logs."""
+    if len(value) <= limit:
+        return value
+    return f"{value[:limit]}... ({len(value)} chars)"
+
+
+def _load_credentials_file(cred_path):
+    """Load a credentials JSON file with the scopes the enabled tools need.
+
+    Service account keys keep their usual path. Any other type that google-auth
+    understands (impersonated_service_account from
+    ``gcloud auth application-default login --impersonate-service-account``,
+    authorized_user, external_account) is loaded with load_credentials_from_file,
+    so organizations that block key creation (iam.disableServiceAccountKeyCreation)
+    can still run the server as a service account without a downloadable key.
+    """
+    with open(cred_path) as f:
+        cred_type = json.load(f).get("type")
+    if cred_type == "service_account":
+        return service_account.Credentials.from_service_account_file(cred_path, scopes=SCOPES)
+    creds, _ = google.auth.load_credentials_from_file(cred_path, scopes=SCOPES)
+    return creds
+
 
 def get_gsc_service():
     """
@@ -126,17 +204,17 @@ def get_gsc_service():
     # GSC_OAUTH_CLIENT_SECRETS_FILE_EXPLICIT) rather than re-reading os.environ at
     # call time, because the env var may have been cleared by the caller after module
     # import (e.g. by test frameworks or MCP hosts that scope env vars narrowly).
-    if GSC_CREDENTIALS_PATH and not os.path.exists(GSC_CREDENTIALS_PATH):
+    if GSC_CREDENTIALS_PATH and not GSC_CREDENTIALS_JSON and not os.path.exists(GSC_CREDENTIALS_PATH):
         raise FileNotFoundError(
-            f"GSC_CREDENTIALS_PATH is set to {GSC_CREDENTIALS_PATH!r} but the file "
-            f"does not exist. "
+            f"GSC_CREDENTIALS_PATH is set to {_redact(GSC_CREDENTIALS_PATH)!r} but the "
+            f"file does not exist. "
             f"If running via uvx, this MUST be an absolute path to your service account "
             f"credentials JSON file — placing the file in your project folder is not "
             f"sufficient because uvx runs the code from an internal cache directory."
         )
-    if GSC_OAUTH_CLIENT_SECRETS_FILE_EXPLICIT and not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
+    if GSC_OAUTH_CLIENT_SECRETS_FILE_EXPLICIT and not GSC_OAUTH_CLIENT_SECRETS_JSON and not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
         raise FileNotFoundError(
-            f"GSC_OAUTH_CLIENT_SECRETS_FILE is set to {OAUTH_CLIENT_SECRETS_FILE!r} "
+            f"GSC_OAUTH_CLIENT_SECRETS_FILE is set to {_redact(OAUTH_CLIENT_SECRETS_FILE)!r} "
             f"but the file does not exist. "
             f"If running via uvx, this MUST be an absolute path to your OAuth "
             f"client_secrets.json file."
@@ -152,12 +230,22 @@ def get_gsc_service():
             pass
     
     # Try service account authentication
+    if GSC_CREDENTIALS_JSON:
+        try:
+            creds = service_account.Credentials.from_service_account_info(
+                json.loads(GSC_CREDENTIALS_JSON), scopes=SCOPES
+            )
+        except Exception as e:
+            raise ValueError(
+                "GSC_CREDENTIALS is set but does not contain a usable service account "
+                f"JSON key: {_redact(str(e))}"
+            ) from e
+        return build("searchconsole", "v1", credentials=creds, cache_discovery=False)
+
     for cred_path in POSSIBLE_CREDENTIAL_PATHS:
         if cred_path and os.path.exists(cred_path):
             try:
-                creds = service_account.Credentials.from_service_account_file(
-                    cred_path, scopes=SCOPES
-                )
+                creds = _load_credentials_file(cred_path)
                 return build("searchconsole", "v1", credentials=creds, cache_discovery=False)
             except Exception as e:
                 continue  # Try the next path if this one fails
@@ -180,6 +268,32 @@ def get_gsc_service():
         f"that you cannot access — you MUST use the environment variables with "
         f"absolute paths."
     )
+
+def _make_oauth_flow():
+    """
+    Build the installed-app OAuth flow from GSC_OAUTH_CLIENT_SECRETS (inline JSON)
+    or from the client secrets file. Inline JSON wins when both are set.
+    """
+    if GSC_OAUTH_CLIENT_SECRETS_JSON:
+        try:
+            return InstalledAppFlow.from_client_config(
+                json.loads(GSC_OAUTH_CLIENT_SECRETS_JSON), SCOPES
+            )
+        except Exception as e:
+            raise ValueError(
+                f"GSC_OAUTH_CLIENT_SECRETS is set but does not contain usable OAuth "
+                f"client secrets JSON: {e}"
+            ) from e
+
+    # Check if client secrets file exists
+    if not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
+        raise FileNotFoundError(
+            f"OAuth client secrets file not found. Please place a client_secrets.json file in the script directory "
+            f"or set the GSC_OAUTH_CLIENT_SECRETS_FILE environment variable."
+        )
+
+    return InstalledAppFlow.from_client_secrets_file(OAUTH_CLIENT_SECRETS_FILE, SCOPES)
+
 
 def get_gsc_service_oauth():
     """
@@ -207,9 +321,7 @@ def get_gsc_service_oauth():
         if creds and creds.expired and creds.refresh_token:
             try:
                 creds.refresh(Request())
-                # Save the refreshed credentials
-                with open(TOKEN_FILE, 'w') as token:
-                    token.write(creds.to_json())
+                _write_token(creds)
             except Exception as e:
                 # Refresh failed (revoked/expired refresh token, network error, or a
                 # scope mismatch). Do NOT delete the token file — a transient failure
@@ -222,20 +334,10 @@ def get_gsc_service_oauth():
         
         # Start new OAuth flow if we don't have valid credentials
         if not creds or not creds.valid:
-            # Check if client secrets file exists
-            if not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
-                raise FileNotFoundError(
-                    f"OAuth client secrets file not found. Please place a client_secrets.json file in the script directory "
-                    f"or set the GSC_OAUTH_CLIENT_SECRETS_FILE environment variable."
-                )
-
             # Start OAuth flow — opens a browser window on macOS even from MCP subprocess.
-            flow = InstalledAppFlow.from_client_secrets_file(OAUTH_CLIENT_SECRETS_FILE, SCOPES)
+            flow = _make_oauth_flow()
             creds = flow.run_local_server(port=0)
-            
-            # Save the credentials for future use
-            with open(TOKEN_FILE, 'w') as token:
-                token.write(creds.to_json())
+            _write_token(creds)
     
     # Build and return the service
     return build("searchconsole", "v1", credentials=creds, cache_discovery=False)
@@ -265,6 +367,120 @@ def _site_not_found_error(site_url: str) -> str:
     return "\n".join(lines)
 
 
+def _tool_error(message: str) -> CallToolResult:
+    """Return a failed tool result that keeps the hand-written message.
+
+    A plain ``return "Error: ..."`` is a successful MCP result (``isError`` false),
+    so clients cannot tell a failure from data. Raising would set ``isError``, but
+    FastMCP prefixes the text with ``Error executing tool <name>:``. Returning
+    ``CallToolResult`` sets the flag and leaves the message unchanged.
+
+    ``structuredContent`` matches the ``{"result": str}`` schema FastMCP builds
+    from a ``-> str`` annotation, so result validation still passes.
+    """
+    return CallToolResult(
+        content=[TextContent(type="text", text=message)],
+        structuredContent={"result": message},
+        isError=True,
+    )
+
+
+_API_ROOT = "https://searchconsole.googleapis.com/webmasters/v3"
+RESUBMIT_WINDOW = timedelta(hours=24)
+
+
+def _log_write(tool: str, args: Dict[str, Any], outcome: str, detail: Optional[str] = None) -> None:
+    """Append one write attempt to WRITES_LOG as a JSON line. Never raises."""
+    entry = {
+        "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "tool": tool,
+        "args": args,
+        "dry_run": outcome == "dry_run",
+        "outcome": outcome,
+    }
+    if detail:
+        entry["detail"] = detail[:500]
+    try:
+        fd = os.open(WRITES_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+
+
+def _last_sitemap_submit(site_url: str, sitemap_url: str) -> Optional[datetime]:
+    """Time of the most recent successful submit of this sitemap in WRITES_LOG, if any."""
+    try:
+        with open(WRITES_LOG) as f:
+            lines = deque(f, maxlen=5000)
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if (
+            entry.get("tool") == "submit_sitemap"
+            and entry.get("outcome") == "success"
+            and entry.get("args", {}).get("site_url") == site_url
+            and entry.get("args", {}).get("sitemap_url") == sitemap_url
+        ):
+            try:
+                return datetime.fromisoformat(entry["time"])
+            except (KeyError, ValueError):
+                return None
+    return None
+
+
+async def _guarded_write(
+    tool: str,
+    args: Dict[str, Any],
+    dry_run: bool,
+    http_method: str,
+    path: str,
+    run,
+    requires: str,
+    blocked_message: str,
+):
+    """Shared dry-run, safety guard, and audit log for every tool that changes GSC.
+
+    ``requires`` is "write" (GSC_ALLOW_WRITE or GSC_ALLOW_DESTRUCTIVE) or
+    "destructive" (GSC_ALLOW_DESTRUCTIVE only). ``run`` is a zero-argument coroutine
+    factory that performs the real call.
+    """
+    allowed = ALLOW_DESTRUCTIVE if requires == "destructive" else ALLOW_WRITE
+    if dry_run:
+        _log_write(tool, args, "dry_run")
+        preview: Dict[str, Any] = {
+            "dry_run": True,
+            "tool": tool,
+            "request": {"method": http_method, "url": f"{_API_ROOT}/{path}"},
+            "note": "No API call was made. Call again with dry_run=false to send this request.",
+        }
+        if not allowed:
+            flag = "GSC_ALLOW_DESTRUCTIVE=true" if requires == "destructive" else "GSC_ALLOW_WRITE=true"
+            preview["note"] += f" Sending it also requires {flag}."
+        return json.dumps(preview)
+    if not allowed:
+        _log_write(tool, args, "blocked")
+        return _tool_error(blocked_message)
+    result = await run()
+    if isinstance(result, CallToolResult) and result.isError:
+        _log_write(tool, args, "error", result.content[0].text)
+    else:
+        _log_write(tool, args, "success")
+    return result
+
+
+def _site_path(site_url: str) -> str:
+    return f"sites/{quote(site_url, safe='')}"
+
+
+def _sitemap_path(site_url: str, sitemap_url: str) -> str:
+    return f"{_site_path(site_url)}/sitemaps/{quote(sitemap_url, safe='')}"
+
+
 async def _execute(request):
     """Run a blocking googleapiclient request off the event loop.
 
@@ -278,6 +494,117 @@ async def _execute(request):
     threads, each building its own service instance.
     """
     return await asyncio.to_thread(request.execute)
+
+
+async def _query_with_total(service, site_url: str, request: dict):
+    """Run a Search Analytics query and, when it has dimensions, its total.
+
+    The total is the same request (dates, filters, search type, data state) with no
+    dimensions, which is the number the Search Console dashboard shows. Returns
+    ``(response, total_response)``; ``total_response`` is None for date-only
+    queries, whose rows already add up to the total. Both calls run concurrently.
+    """
+    if all(d == "date" for d in request.get("dimensions", [])):
+        return await _execute(service.searchanalytics().query(siteUrl=site_url, body=request)), None
+    total_body = {k: v for k, v in request.items() if k not in ("dimensions", "rowLimit", "startRow")}
+    return await asyncio.gather(
+        _execute(service.searchanalytics().query(siteUrl=site_url, body=request)),
+        _execute(service.searchanalytics().query(siteUrl=site_url, body=total_body)),
+    )
+
+
+def _coverage(rows: List[Dict[str, Any]], total_response: Optional[dict], dimensions: List[str]) -> Optional[Dict[str, Any]]:
+    """Share of the true total that the returned rows carry.
+
+    Google drops anonymized queries and caps rows, so summing rows undercounts,
+    sometimes by most of the traffic. Agents should quote ``total_clicks`` and
+    ``total_impressions`` as totals, never a sum of rows.
+    """
+    if total_response is None:
+        return None
+    total = (total_response.get("rows") or [{}])[0]
+    total_clicks = total.get("clicks", 0)
+    total_impressions = total.get("impressions", 0)
+    row_clicks = sum(r.get("clicks", 0) for r in rows)
+    row_impressions = sum(r.get("impressions", 0) for r in rows)
+    note = (
+        "Share of the total (same dates and filters) carried by the returned rows. "
+        "Quote total_clicks/total_impressions as totals, not a sum of rows."
+    )
+    if "page" in dimensions:
+        note += " impressions_share can exceed 1 when grouping by page, because impressions are then counted per page."
+    return {
+        "rows_clicks": row_clicks,
+        "total_clicks": total_clicks,
+        "clicks_share": round(row_clicks / total_clicks, 4) if total_clicks else None,
+        "rows_impressions": row_impressions,
+        "total_impressions": total_impressions,
+        "impressions_share": round(row_impressions / total_impressions, 4) if total_impressions else None,
+        "note": note,
+    }
+
+
+FRESHNESS_TTL_SECONDS = 600
+_settled_cache: Dict[str, tuple] = {}
+
+
+async def _settled_through(service, site_url: str) -> Optional[str]:
+    """Last day (YYYY-MM-DD) Google has finished processing for this property.
+
+    Google only fills ``metadata.firstIncompleteDate`` for date-grouped queries with
+    ``dataState: all`` whose range reaches incomplete days, so this asks about the last
+    10 days by date. If the field is missing, the latest date that ``dataState: final``
+    returns is used instead. Cached per property; None if it cannot be determined.
+    """
+    cached = _settled_cache.get(site_url)
+    if cached and time.monotonic() - cached[0] < FRESHNESS_TTL_SECONDS:
+        return cached[1]
+    today = datetime.now().date()
+    body = {
+        "startDate": (today - timedelta(days=10)).strftime("%Y-%m-%d"),
+        "endDate": today.strftime("%Y-%m-%d"),
+        "dimensions": ["date"],
+        "rowLimit": 20,
+        "dataState": "all",
+    }
+    settled = None
+    try:
+        response = await _execute(service.searchanalytics().query(siteUrl=site_url, body=body))
+        first_incomplete = (response.get("metadata") or {}).get("firstIncompleteDate")
+        if first_incomplete:
+            settled = (datetime.strptime(first_incomplete, "%Y-%m-%d").date() - timedelta(days=1)).isoformat()
+        else:
+            final = await _execute(
+                service.searchanalytics().query(siteUrl=site_url, body={**body, "dataState": "final"})
+            )
+            dates = []
+            for row in final.get("rows") or []:
+                try:
+                    dates.append(datetime.strptime(row["keys"][0], "%Y-%m-%d").date())
+                except (KeyError, IndexError, TypeError, ValueError):
+                    continue
+            settled = max(dates).isoformat() if dates else None
+    except Exception:
+        return None
+    _settled_cache[site_url] = (time.monotonic(), settled)
+    return settled
+
+
+def _freshness(settled_through: Optional[str], data_state: str, end_date: str) -> Dict[str, Any]:
+    """How much of a result window is still being processed by Google.
+
+    With ``dataState: all`` (the default, matching the dashboard), days after
+    ``settled_through`` are partial and their numbers will still rise.
+    """
+    if settled_through is None:
+        unsettled = None
+    else:
+        unsettled = data_state == "all" and end_date > settled_through
+    return {
+        "data_state": data_state,
+        "settled_through": settled_through,
+        "window_includes_unsettled_days": unsettled,
+    }
 
 
 @mcp.tool()
@@ -320,6 +647,7 @@ Analytics & Reporting:
   - compare_search_periods: Compare performance between two time periods
   - get_search_by_page_query: Search terms driving traffic to a specific page
   - get_advanced_search_analytics: Advanced filtering by country, device, query, page
+  - diagnose_traffic_drop: One-call drop diagnosis: totals change, step-down day, losing pages/queries, index check
 
 URL Inspection & Indexing:
   - inspect_url_enhanced: Detailed crawl/index status for a specific URL
@@ -329,7 +657,7 @@ URL Inspection & Indexing:
 Sitemaps:
   - get_sitemaps: List all sitemaps for a site
   - list_sitemaps_enhanced: Detailed sitemap info including errors and warnings
-  - manage_sitemaps: Submit or delete sitemaps (requires GSC_ALLOW_DESTRUCTIVE=true for delete)
+  - manage_sitemaps: Submit or delete sitemaps (submit requires GSC_ALLOW_WRITE=true; delete requires GSC_ALLOW_DESTRUCTIVE=true; dry_run works without either)
 
 Destructive (disabled by default, set GSC_ALLOW_DESTRUCTIVE=true to enable):
   - add_site: Add a new property to GSC
@@ -372,23 +700,32 @@ async def list_properties() -> str:
             ],
         })
     except FileNotFoundError as e:
-        return f"Error: {str(e)}"
+        return _tool_error(f"Error: {str(e)}")
     except Exception as e:
-        return f"Error retrieving properties: {str(e)}"
+        return _tool_error(f"Error retrieving properties: {str(e)}")
 
 @mcp.tool()
-async def add_site(site_url: str) -> str:
+async def add_site(site_url: str, dry_run: bool = False) -> str:
     """
     Add a site to your Search Console properties.
     
     Args:
         site_url: The URL of the site to add (must be exact match e.g. https://example.com, or https://www.example.com, or https://subdomain.example.com/path/, for domain properties use format: sc-domain:example.com)
+        dry_run: Return the exact request without sending it. Call with dry_run=true first and
+                 confirm with the user before sending.
     """
-    if not ALLOW_DESTRUCTIVE:
-        return (
+    return await _guarded_write(
+        "add_site", {"site_url": site_url}, dry_run, "PUT", _site_path(site_url),
+        lambda: _add_site(site_url),
+        requires="destructive",
+        blocked_message=(
             "Safety: add_site is a destructive operation that modifies your GSC account. "
             "Set GSC_ALLOW_DESTRUCTIVE=true in your environment to enable add/delete tools."
-        )
+        ),
+    )
+
+
+async def _add_site(site_url: str):
     try:
         service = get_gsc_service()
         
@@ -414,42 +751,51 @@ async def add_site(site_url: str) -> str:
             return f"Site {site_url} is already added to Search Console."
         elif error_code == 403:
             if error_reason == 'forbidden':
-                return f"Error: You don't have permission to add this site. Please verify ownership first."
+                return _tool_error(f"Error: You don't have permission to add this site. Please verify ownership first.")
             elif error_reason == 'quotaExceeded':
-                return f"Error: API quota exceeded. Please try again later."
+                return _tool_error(f"Error: API quota exceeded. Please try again later.")
             else:
-                return f"Error: Permission denied. {error_message}"
+                return _tool_error(f"Error: Permission denied. {error_message}")
         elif error_code == 400:
             if error_reason == 'invalidParameter':
-                return f"Error: Invalid site URL format. Please check the URL format and try again."
+                return _tool_error(f"Error: Invalid site URL format. Please check the URL format and try again.")
             else:
-                return f"Error: Bad request. {error_message}"
+                return _tool_error(f"Error: Bad request. {error_message}")
         elif error_code == 401:
-            return f"Error: Unauthorized. Please check your credentials."
+            return _tool_error(f"Error: Unauthorized. Please check your credentials.")
         elif error_code == 429:
-            return f"Error: Too many requests. Please try again later."
+            return _tool_error(f"Error: Too many requests. Please try again later.")
         elif error_code == 500:
-            return f"Error: Internal server error from Google Search Console API. Please try again later."
+            return _tool_error(f"Error: Internal server error from Google Search Console API. Please try again later.")
         elif error_code == 503:
-            return f"Error: Service unavailable. Google Search Console API is currently down. Please try again later."
+            return _tool_error(f"Error: Service unavailable. Google Search Console API is currently down. Please try again later.")
         else:
-            return f"Error adding site (HTTP {error_code}): {error_message}"
+            return _tool_error(f"Error adding site (HTTP {error_code}): {error_message}")
     except Exception as e:
-        return f"Error adding site: {str(e)}"
+        return _tool_error(f"Error adding site: {str(e)}")
 
 @mcp.tool()
-async def delete_site(site_url: str) -> str:
+async def delete_site(site_url: str, dry_run: bool = False) -> str:
     """
     Remove a site from your Search Console properties.
     
     Args:
         site_url: The URL of the site to remove (must be exact match e.g. https://example.com, or https://www.example.com, or https://subdomain.example.com/path/, for domain properties use format: sc-domain:example.com)
+        dry_run: Return the exact request without sending it. Call with dry_run=true first and
+                 confirm with the user before sending.
     """
-    if not ALLOW_DESTRUCTIVE:
-        return (
+    return await _guarded_write(
+        "delete_site", {"site_url": site_url}, dry_run, "DELETE", _site_path(site_url),
+        lambda: _delete_site(site_url),
+        requires="destructive",
+        blocked_message=(
             "Safety: delete_site permanently removes a property from your GSC account. "
             "Set GSC_ALLOW_DESTRUCTIVE=true in your environment to enable add/delete tools."
-        )
+        ),
+    )
+
+
+async def _delete_site(site_url: str):
     try:
         service = get_gsc_service()
         
@@ -465,31 +811,31 @@ async def delete_site(site_url: str) -> str:
         error_reason = error_details.get('errors', [{}])[0].get('reason', '')
         
         if error_code == 404:
-            return f"Site {site_url} was not found in Search Console."
+            return _tool_error(f"Site {site_url} was not found in Search Console.")
         elif error_code == 403:
             if error_reason == 'forbidden':
-                return f"Error: You don't have permission to remove this site."
+                return _tool_error(f"Error: You don't have permission to remove this site.")
             elif error_reason == 'quotaExceeded':
-                return f"Error: API quota exceeded. Please try again later."
+                return _tool_error(f"Error: API quota exceeded. Please try again later.")
             else:
-                return f"Error: Permission denied. {error_message}"
+                return _tool_error(f"Error: Permission denied. {error_message}")
         elif error_code == 400:
             if error_reason == 'invalidParameter':
-                return f"Error: Invalid site URL format. Please check the URL format and try again."
+                return _tool_error(f"Error: Invalid site URL format. Please check the URL format and try again.")
             else:
-                return f"Error: Bad request. {error_message}"
+                return _tool_error(f"Error: Bad request. {error_message}")
         elif error_code == 401:
-            return f"Error: Unauthorized. Please check your credentials."
+            return _tool_error(f"Error: Unauthorized. Please check your credentials.")
         elif error_code == 429:
-            return f"Error: Too many requests. Please try again later."
+            return _tool_error(f"Error: Too many requests. Please try again later.")
         elif error_code == 500:
-            return f"Error: Internal server error from Google Search Console API. Please try again later."
+            return _tool_error(f"Error: Internal server error from Google Search Console API. Please try again later.")
         elif error_code == 503:
-            return f"Error: Service unavailable. Google Search Console API is currently down. Please try again later."
+            return _tool_error(f"Error: Service unavailable. Google Search Console API is currently down. Please try again later.")
         else:
-            return f"Error removing site (HTTP {error_code}): {error_message}"
+            return _tool_error(f"Error removing site (HTTP {error_code}): {error_message}")
     except Exception as e:
-        return f"Error removing site: {str(e)}"
+        return _tool_error(f"Error removing site: {str(e)}")
 
 @mcp.tool()
 async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = "query", row_limit: int = 20) -> str:
@@ -526,8 +872,10 @@ async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = 
             "dataState": DATA_STATE
         }
         
-        # Execute request
-        response = await _execute(service.searchanalytics().query(siteUrl=site_url, body=request))
+        (response, total_response), settled = await asyncio.gather(
+            _query_with_total(service, site_url, request),
+            _settled_through(service, site_url),
+        )
         
         if not response.get("rows"):
             return f"No search analytics data found for {site_url} in the last {days} days."
@@ -543,7 +891,7 @@ async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = 
             entry["position"] = round(row.get("position", 0), 1)
             rows.append(entry)
 
-        return json.dumps({
+        result = {
             "site_url": site_url,
             "date_range": {
                 "start": start_date.strftime("%Y-%m-%d"),
@@ -552,12 +900,17 @@ async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = 
             },
             "dimensions": dimension_list,
             "row_count": len(rows),
-            "rows": rows,
-        })
+            "freshness": _freshness(settled, DATA_STATE, request["endDate"]),
+        }
+        coverage = _coverage(response["rows"], total_response, dimension_list)
+        if coverage:
+            result["coverage"] = coverage
+        result["rows"] = rows
+        return json.dumps(result)
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error retrieving search analytics: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error retrieving search analytics: {str(e)}")
 
 @mcp.tool()
 async def get_site_details(site_url: str) -> str:
@@ -597,7 +950,7 @@ async def get_site_details(site_url: str) -> str:
 
         return json.dumps(result)
     except Exception as e:
-        return f"Error retrieving site details: {str(e)}"
+        return _tool_error(f"Error retrieving site details: {str(e)}")
 
 @mcp.tool()
 async def get_sitemaps(site_url: str) -> str:
@@ -637,18 +990,20 @@ async def get_sitemaps(site_url: str) -> str:
             elif warnings > 0:
                 status = "Has warnings"
 
-            indexed_urls = None
+            # The API stopped reporting an indexed count per sitemap; "submitted"
+            # is the number of URLs listed in the sitemap, not how many are indexed.
+            submitted_urls = None
             if "contents" in sitemap:
                 for content in sitemap["contents"]:
                     if content.get("type") == "web":
-                        indexed_urls = content.get("submitted")
+                        submitted_urls = content.get("submitted")
                         break
 
             sitemap_list.append({
                 "path": sitemap.get("path", "Unknown"),
                 "last_downloaded": last_downloaded,
                 "status": status,
-                "indexed_urls": indexed_urls,
+                "submitted_urls": submitted_urls,
                 "errors": errors,
                 "warnings": warnings,
             })
@@ -660,8 +1015,8 @@ async def get_sitemaps(site_url: str) -> str:
         })
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error retrieving sitemaps: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error retrieving sitemaps: {str(e)}")
 
 def _rich_results_summary(inspection: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Shape the richResultsResult of a URL inspection into a reportable summary.
@@ -753,8 +1108,8 @@ async def inspect_url_enhanced(site_url: str, page_url: str) -> str:
         })
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error inspecting URL: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error inspecting URL: {str(e)}")
 
 # Max URLs inspected concurrently in batch_url_inspection. The URL Inspection API
 # allows 600 queries/minute per site, so 10 in-flight is comfortably within limits.
@@ -826,10 +1181,10 @@ async def batch_url_inspection(site_url: str, urls: str) -> str:
         url_list = [url.strip() for url in urls.split('\n') if url.strip()]
 
         if not url_list:
-            return "No URLs provided for inspection."
+            return _tool_error("No URLs provided for inspection.")
 
         if len(url_list) > 10:
-            return f"Too many URLs provided ({len(url_list)}). Please limit to 10 URLs per batch to avoid API quota issues."
+            return _tool_error(f"Too many URLs provided ({len(url_list)}). Please limit to 10 URLs per batch to avoid API quota issues.")
 
         # Inspect concurrently. The URL Inspection API is slow (especially on
         # sc-domain:* properties); running 10 URLs sequentially blew past the MCP
@@ -851,16 +1206,18 @@ async def batch_url_inspection(site_url: str, urls: str) -> str:
         })
 
     except Exception as e:
-        return f"Error performing batch inspection: {str(e)}"
+        return _tool_error(f"Error performing batch inspection: {str(e)}")
 
 def _check_indexing_single_url(site_url: str, page_url: str) -> Dict[str, Optional[str]]:
     """Inspect one URL and classify it into indexing-issue buckets.
 
     Builds its own service so it is safe to run in a worker thread. Never raises:
-    failures are recorded under ``not_indexed``. Returns one string (or None) per
+    failures are recorded under ``inspection_failed``, since a URL that could not be
+    inspected is not known to be unindexed. Returns one string (or None) per
     category so the caller can aggregate results in input order.
     """
     result: Dict[str, Optional[str]] = {
+        "inspection_failed": None,
         "not_indexed": None,
         "canonical_issues": None,
         "robots_blocked": None,
@@ -873,7 +1230,7 @@ def _check_indexing_single_url(site_url: str, page_url: str) -> Dict[str, Option
         response = service.urlInspection().index().inspect(body=request).execute()
 
         if not response or "inspectionResult" not in response:
-            result["not_indexed"] = f"{page_url} - No inspection data found"
+            result["inspection_failed"] = f"{page_url} - No inspection data found"
             return result
 
         inspection = response["inspectionResult"]
@@ -902,7 +1259,7 @@ def _check_indexing_single_url(site_url: str, page_url: str) -> Dict[str, Option
         if fetch_state != "SUCCESSFUL":
             result["fetch_issues"] = f"{page_url} - {fetch_state}"
     except Exception as e:
-        result["not_indexed"] = f"{page_url} - Error: {str(e)}"
+        result["inspection_failed"] = f"{page_url} - Error: {str(e)}"
     return result
 
 
@@ -926,10 +1283,10 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
         url_list = [url.strip() for url in urls.split('\n') if url.strip()]
 
         if not url_list:
-            return "No URLs provided for inspection."
+            return _tool_error("No URLs provided for inspection.")
 
         if len(url_list) > 10:
-            return f"Too many URLs provided ({len(url_list)}). Please limit to 10 URLs per batch to avoid API quota issues."
+            return _tool_error(f"Too many URLs provided ({len(url_list)}). Please limit to 10 URLs per batch to avoid API quota issues.")
 
         # Inspect concurrently — same reasoning as batch_url_inspection (#31): the
         # sequential loop timed out on sc-domain:* properties near the 10-URL cap.
@@ -944,6 +1301,7 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
 
         # Aggregate the per-URL classifications by category, in input order.
         issues_summary = {
+            "inspection_failed": [],
             "not_indexed": [],
             "canonical_issues": [],
             "robots_blocked": [],
@@ -961,11 +1319,13 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
                 "total_checked": len(url_list),
                 "indexed": len(issues_summary["indexed"]),
                 "not_indexed": len(issues_summary["not_indexed"]),
+                "inspection_failed": len(issues_summary["inspection_failed"]),
                 "canonical_issues": len(issues_summary["canonical_issues"]),
                 "robots_blocked": len(issues_summary["robots_blocked"]),
                 "fetch_issues": len(issues_summary["fetch_issues"]),
             },
             "issues": {
+                "inspection_failed": issues_summary["inspection_failed"],
                 "not_indexed": issues_summary["not_indexed"],
                 "canonical_issues": issues_summary["canonical_issues"],
                 "robots_blocked": issues_summary["robots_blocked"],
@@ -975,7 +1335,7 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
         })
 
     except Exception as e:
-        return f"Error checking indexing issues: {str(e)}"
+        return _tool_error(f"Error checking indexing issues: {str(e)}")
 
 @mcp.tool()
 async def get_performance_overview(site_url: str, days: int = 28) -> str:
@@ -1004,18 +1364,20 @@ async def get_performance_overview(site_url: str, days: int = 28) -> str:
             "dataState": DATA_STATE
         }
         
-        total_response = await _execute(service.searchanalytics().query(siteUrl=site_url, body=total_request))
-        
         # Get by date for trend
         date_request = {
             "startDate": start_date.strftime("%Y-%m-%d"),
             "endDate": end_date.strftime("%Y-%m-%d"),
             "dimensions": ["date"],
-            "rowLimit": days,
+            "rowLimit": days + 1,  # start_date..end_date is inclusive: days + 1 dates
             "dataState": DATA_STATE
         }
         
-        date_response = await _execute(service.searchanalytics().query(siteUrl=site_url, body=date_request))
+        total_response, date_response, settled = await asyncio.gather(
+            _execute(service.searchanalytics().query(siteUrl=site_url, body=total_request)),
+            _execute(service.searchanalytics().query(siteUrl=site_url, body=date_request)),
+            _settled_through(service, site_url),
+        )
         
         if not total_response.get("rows"):
             return f"No performance data available for {site_url} in the last {days} days."
@@ -1047,13 +1409,14 @@ async def get_performance_overview(site_url: str, days: int = 28) -> str:
                 "end": end_date.strftime("%Y-%m-%d"),
                 "days": days,
             },
+            "freshness": _freshness(settled, DATA_STATE, end_date.strftime("%Y-%m-%d")),
             "totals": totals,
             "daily_trend": daily_trend,
         })
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error retrieving performance overview: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error retrieving performance overview: {str(e)}")
 
 @mcp.tool()
 async def get_advanced_search_analytics(
@@ -1112,7 +1475,7 @@ async def get_advanced_search_analytics(
         # Resolve and validate data_state (per-call override or fall back to global setting)
         resolved_data_state = (data_state or DATA_STATE).lower().strip()
         if resolved_data_state not in ("all", "final"):
-            return (
+            return _tool_error(
                 f"Invalid data_state value '{data_state}'. "
                 "Accepted values are 'all' (matches GSC dashboard) or 'final' (2-3 day lag)."
             )
@@ -1142,12 +1505,12 @@ async def get_advanced_search_analytics(
             try:
                 filter_list = json.loads(filters)
             except json.JSONDecodeError:
-                return "Invalid filters JSON. Please provide a valid JSON array of filter objects."
+                return _tool_error("Invalid filters JSON. Please provide a valid JSON array of filter objects.")
             if not isinstance(filter_list, list) or len(filter_list) == 0:
-                return "Invalid filters value. Expected a non-empty JSON array of filter objects."
+                return _tool_error("Invalid filters value. Expected a non-empty JSON array of filter objects.")
             for f in filter_list:
                 if not all(k in f for k in ("dimension", "operator", "expression")):
-                    return (
+                    return _tool_error(
                         "Each filter object must have 'dimension', 'operator', and 'expression' keys. "
                         f"Invalid filter: {f}"
                     )
@@ -1162,8 +1525,10 @@ async def get_advanced_search_analytics(
             request["dimensionFilterGroups"] = [{"filters": [single_filter]}]
             active_filters = [single_filter]
         
-        # Execute request
-        response = await _execute(service.searchanalytics().query(siteUrl=site_url, body=request))
+        (response, total_response), settled = await asyncio.gather(
+            _query_with_total(service, site_url, request),
+            _settled_through(service, site_url),
+        )
         
         if not response.get("rows"):
             no_data_msg = (
@@ -1201,7 +1566,7 @@ async def get_advanced_search_analytics(
             rows.sort(key=lambda r: r.get(sort_by, 0), reverse=reverse)
 
         has_more = len(response.get("rows", [])) == effective_row_limit
-        return json.dumps({
+        result = {
             "site_url": site_url,
             "date_range": {"start": start_date, "end": end_date},
             "search_type": search_type,
@@ -1213,12 +1578,24 @@ async def get_advanced_search_analytics(
                 "has_more": has_more,
                 "next_start_row": start_row + effective_row_limit if has_more else None,
             },
-            "rows": rows,
-        })
+            "freshness": _freshness(settled, resolved_data_state, end_date),
+        }
+        coverage = _coverage(response["rows"], total_response, dimension_list)
+        if coverage:
+            result["coverage"] = coverage
+        result["rows"] = rows
+        return json.dumps(result)
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error retrieving advanced search analytics: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error retrieving advanced search analytics: {str(e)}")
+
+COMPARE_ROW_LIMIT = 25000  # Search Analytics API maximum per request
+
+
+def _round_or_none(value, digits):
+    return round(value, digits) if value is not None else None
+
 
 @mcp.tool()
 async def compare_search_periods(
@@ -1241,6 +1618,12 @@ async def compare_search_periods(
     Period 1 and the previous period as Period 2. Percentages are null when the
     Period 2 baseline is zero.
 
+    Each item has a status: "both", "new" (only in Period 1) or "lost" (only in
+    Period 2). Positions are null for the period an item is missing from, and so is
+    position_diff. Each period is read up to 25,000 rows; rows_capped says whether
+    it hit that limit, and items whose change is unknown because of it are counted
+    in beyond_row_limit_items instead of being ranked.
+
     Args:
         site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/" or
                   "sc-domain:example.com"). Domain properties cover all subdomains — use the
@@ -1258,44 +1641,48 @@ async def compare_search_periods(
         # Parse dimensions
         dimension_list = [d.strip() for d in dimensions.split(",")]
         
-        # Build requests for both periods
-        period1_request = {
-            "startDate": period1_start,
-            "endDate": period1_end,
-            "dimensions": dimension_list,
-            "rowLimit": 1000,  # Get more to ensure we can match items between periods
-            "dataState": DATA_STATE
-        }
-        
-        period2_request = {
-            "startDate": period2_start,
-            "endDate": period2_end,
-            "dimensions": dimension_list,
-            "rowLimit": 1000,
-            "dataState": DATA_STATE
-        }
-        
-        # Execute requests
-        period1_response = await _execute(service.searchanalytics().query(siteUrl=site_url, body=period1_request))
-        period2_response = await _execute(service.searchanalytics().query(siteUrl=site_url, body=period2_request))
+        def period_request(start, end):
+            return {
+                "startDate": start,
+                "endDate": end,
+                "dimensions": dimension_list,
+                "rowLimit": COMPARE_ROW_LIMIT,
+                "dataState": DATA_STATE,
+            }
+
+        period1_response, period2_response, settled = await asyncio.gather(
+            _execute(service.searchanalytics().query(siteUrl=site_url, body=period_request(period1_start, period1_end))),
+            _execute(service.searchanalytics().query(siteUrl=site_url, body=period_request(period2_start, period2_end))),
+            _settled_through(service, site_url),
+        )
         
         period1_rows = period1_response.get("rows", [])
         period2_rows = period2_response.get("rows", [])
         
         if not period1_rows and not period2_rows:
             return f"No data found for either period for {site_url}."
-        
-        # Create dictionaries for easy lookup
+
+        # A period that hit the row cap was cut off: a key missing from it may
+        # still have traffic there, so it cannot be scored as a gain or loss.
+        period1_capped = len(period1_rows) >= COMPARE_ROW_LIMIT
+        period2_capped = len(period2_rows) >= COMPARE_ROW_LIMIT
+
         period1_data = {tuple(row.get("keys", [])): row for row in period1_rows}
         period2_data = {tuple(row.get("keys", [])): row for row in period2_rows}
         
-        # Find common keys and calculate differences
         all_keys = set(period1_data.keys()) | set(period2_data.keys())
         comparison_data = []
+        beyond_row_limit = 0
+        missing = {"clicks": 0, "impressions": 0, "ctr": 0, "position": None}
         
         for key in all_keys:
-            p1_row = period1_data.get(key, {"clicks": 0, "impressions": 0, "ctr": 0, "position": 0})
-            p2_row = period2_data.get(key, {"clicks": 0, "impressions": 0, "ctr": 0, "position": 0})
+            in_p1, in_p2 = key in period1_data, key in period2_data
+            if (not in_p1 and period1_capped) or (not in_p2 and period2_capped):
+                beyond_row_limit += 1
+                continue
+            status = "both" if in_p1 and in_p2 else ("new" if in_p1 else "lost")
+            p1_row = period1_data.get(key, missing)
+            p2_row = period2_data.get(key, missing)
             
             # Differences are Period 1 relative to Period 2, with Period 2 as the
             # baseline. A positive value always means Period 1 outperformed Period 2
@@ -1307,10 +1694,13 @@ async def compare_search_periods(
             imp_pct = (imp_diff / p2_row.get("impressions", 1)) * 100 if p2_row.get("impressions", 0) > 0 else float('inf')
             
             ctr_diff = p1_row.get("ctr", 0) - p2_row.get("ctr", 0)
-            pos_diff = p2_row.get("position", 0) - p1_row.get("position", 0)  # lower position is better, so positive = Period 1 improved
+            p1_pos, p2_pos = p1_row.get("position"), p2_row.get("position")
+            # A key with no rows in one period has no position there, not position 0.
+            pos_diff = p2_pos - p1_pos if p1_pos is not None and p2_pos is not None else None
             
             comparison_data.append({
                 "key": key,
+                "status": status,
                 "p1_clicks": p1_row.get("clicks", 0),
                 "p2_clicks": p2_row.get("clicks", 0),
                 "click_diff": click_diff,
@@ -1322,8 +1712,8 @@ async def compare_search_periods(
                 "p1_ctr": p1_row.get("ctr", 0),
                 "p2_ctr": p2_row.get("ctr", 0),
                 "ctr_diff": ctr_diff,
-                "p1_position": p1_row.get("position", 0),
-                "p2_position": p2_row.get("position", 0),
+                "p1_position": p1_pos,
+                "p2_position": p2_pos,
                 "pos_diff": pos_diff
             })
         
@@ -1336,6 +1726,7 @@ async def compare_search_periods(
             imp_pct = item["imp_pct"] if item["imp_pct"] != float("inf") else None
             serialisable.append({
                 "key": list(item["key"]),
+                "status": item["status"],
                 "p1_clicks": item["p1_clicks"],
                 "p2_clicks": item["p2_clicks"],
                 "click_diff": item["click_diff"],
@@ -1347,24 +1738,47 @@ async def compare_search_periods(
                 "p1_ctr": round(item["p1_ctr"], 4),
                 "p2_ctr": round(item["p2_ctr"], 4),
                 "ctr_diff": round(item["ctr_diff"], 4),
-                "p1_position": round(item["p1_position"], 1),
-                "p2_position": round(item["p2_position"], 1),
-                "position_diff": round(item["pos_diff"], 1),
+                "p1_position": _round_or_none(item["p1_position"], 1),
+                "p2_position": _round_or_none(item["p2_position"], 1),
+                "position_diff": _round_or_none(item["pos_diff"], 1),
             })
+
+        period1_freshness = _freshness(settled, DATA_STATE, period1_end)
+        period2_freshness = _freshness(settled, DATA_STATE, period2_end)
+        warnings = []
+        p1_unsettled = period1_freshness["window_includes_unsettled_days"]
+        p2_unsettled = period2_freshness["window_includes_unsettled_days"]
+        if p1_unsettled != p2_unsettled and None not in (p1_unsettled, p2_unsettled):
+            partial = "Period 1" if p1_unsettled else "Period 2"
+            warnings.append(
+                f"{partial} includes days after {settled} that Google is still processing, "
+                f"so its clicks and impressions are understated relative to the other period. "
+                f"End both periods on or before {settled} for a like-for-like comparison."
+            )
+        if beyond_row_limit:
+            warnings.append(
+                f"{beyond_row_limit} items appear in only one period while the other period hit "
+                f"the {COMPARE_ROW_LIMIT:,}-row API limit, so their change is unknown. They are "
+                f"left out of the ranking. Narrow the date range or add a filter to include them."
+            )
 
         return json.dumps({
             "site_url": site_url,
-            "period1": {"start": period1_start, "end": period1_end},
-            "period2": {"start": period2_start, "end": period2_end},
+            "period1": {"start": period1_start, "end": period1_end, "rows_capped": period1_capped,
+                        "freshness": period1_freshness},
+            "period2": {"start": period2_start, "end": period2_end, "rows_capped": period2_capped,
+                        "freshness": period2_freshness},
+            "warnings": warnings,
             "dimensions": dimension_list,
             "total_items": len(comparison_data),
+            "beyond_row_limit_items": beyond_row_limit,
             "showing": len(serialisable),
             "comparison": serialisable,
         })
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error comparing search periods: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error comparing search periods: {str(e)}")
 
 @mcp.tool()
 async def get_search_by_page_query(
@@ -1411,14 +1825,23 @@ async def get_search_by_page_query(
             "dataState": DATA_STATE
         }
         
-        # Execute request
-        response = await _execute(service.searchanalytics().query(siteUrl=site_url, body=request))
+        (response, total_response), settled = await asyncio.gather(
+            _query_with_total(service, site_url, request),
+            _settled_through(service, site_url),
+        )
         
-        if not response.get("rows"):
+        query_rows = response.get("rows") or []
+        # Totals are the page's real totals, not a sum of query rows: Google omits
+        # anonymized queries, so the rows usually carry only part of the page's clicks.
+        coverage = _coverage(query_rows, total_response, ["query"])
+        total_clicks = coverage["total_clicks"]
+        total_impressions = coverage["total_impressions"]
+
+        if not query_rows and not total_clicks and not total_impressions:
             return f"No search data found for page {page_url} in the last {days} days."
         
         rows = []
-        for row in response.get("rows", []):
+        for row in query_rows:
             rows.append({
                 "query": row.get("keys", ["Unknown"])[0],
                 "clicks": row.get("clicks", 0),
@@ -1427,10 +1850,7 @@ async def get_search_by_page_query(
                 "position": round(row.get("position", 0), 1),
             })
 
-        total_clicks = sum(r["clicks"] for r in rows)
-        total_impressions = sum(r["impressions"] for r in rows)
-
-        return json.dumps({
+        result = {
             "site_url": site_url,
             "page_url": page_url,
             "date_range": {
@@ -1438,16 +1858,190 @@ async def get_search_by_page_query(
                 "end": end_date.strftime("%Y-%m-%d"),
                 "days": days,
             },
+            "freshness": _freshness(settled, DATA_STATE, end_date.strftime("%Y-%m-%d")),
             "totals": {
                 "clicks": total_clicks,
                 "impressions": total_impressions,
                 "avg_ctr": round(total_clicks / total_impressions, 4) if total_impressions > 0 else 0,
             },
             "row_count": len(rows),
+            "coverage": coverage,
             "rows": rows,
+        }
+        if not rows:
+            result["note"] = (
+                "This page has search traffic, but every query behind it is anonymized "
+                "(rare or personal queries Google does not report), so there are no query rows."
+            )
+        return json.dumps(result)
+    except Exception as e:
+        return _tool_error(f"Error retrieving page query data: {str(e)}")
+
+
+def _step_down(daily: List[Dict[str, Any]], window: int = 7) -> Optional[Dict[str, Any]]:
+    """Day with the largest fall in average daily clicks, comparing ``window`` days on each side."""
+    if len(daily) < 2 * window:
+        return None
+    best = None
+    for i in range(window, len(daily) - window + 1):
+        before = sum(d["clicks"] for d in daily[i - window:i]) / window
+        after = sum(d["clicks"] for d in daily[i:i + window]) / window
+        if before > after and (best is None or before - after > best[1] - best[2]):
+            best = (daily[i]["date"], before, after)
+    if best is None:
+        return None
+    date, before, after = best
+    return {
+        "date": date,
+        "avg_daily_clicks_before": round(before, 1),
+        "avg_daily_clicks_after": round(after, 1),
+        "change_pct": round((after - before) / before * 100, 1) if before else None,
+    }
+
+
+def _losers(current_rows, previous_rows, limit: int) -> List[Dict[str, Any]]:
+    """Keys that lost the most clicks from the previous window to the current one."""
+    current = {r["keys"][0]: r for r in current_rows}
+    previous = {r["keys"][0]: r for r in previous_rows}
+    losses = []
+    for key in set(current) | set(previous):
+        cur = current.get(key, {})
+        prev = previous.get(key, {})
+        diff = cur.get("clicks", 0) - prev.get("clicks", 0)
+        if diff < 0:
+            losses.append({
+                "key": key,
+                "clicks_current": cur.get("clicks", 0),
+                "clicks_previous": prev.get("clicks", 0),
+                "click_diff": diff,
+                "impressions_current": cur.get("impressions", 0),
+                "impressions_previous": prev.get("impressions", 0),
+                "position_current": round(cur["position"], 1) if "position" in cur else None,
+                "position_previous": round(prev["position"], 1) if "position" in prev else None,
+            })
+    losses.sort(key=lambda x: x["click_diff"])
+    return losses[:limit]
+
+
+@mcp.tool()
+async def diagnose_traffic_drop(site_url: str, days: int = 28, inspect_top: int = 3) -> str:
+    """
+    Diagnose a Search Console traffic drop in one call: compares the last `days` settled
+    days with the `days` before them and returns the totals change, the day clicks
+    stepped down, the pages and queries that lost the most clicks, and the index status
+    of the top losing pages. Both windows end on fully processed data, so partial
+    recent days do not fake a drop.
+
+    Args:
+        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/" or
+                  "sc-domain:example.com").
+        days: Length of each window in days (default: 28, min: 7, max: 90)
+        inspect_top: How many of the top losing pages to run URL Inspection on (default: 3, max: 5)
+    """
+    try:
+        days = min(max(days, 7), 90)
+        inspect_top = min(max(inspect_top, 0), 5)
+        service = get_gsc_service()
+
+        settled = await _settled_through(service, site_url)
+        if settled:
+            end = datetime.strptime(settled, "%Y-%m-%d").date()
+        else:
+            end = datetime.now().date() - timedelta(days=3)
+        cur_start = end - timedelta(days=days - 1)
+        prev_end = cur_start - timedelta(days=1)
+        prev_start = prev_end - timedelta(days=days - 1)
+        fmt = lambda d: d.strftime("%Y-%m-%d")
+
+        def body(start, stop, dimensions, row_limit=None):
+            b = {"startDate": fmt(start), "endDate": fmt(stop), "dataState": DATA_STATE}
+            if dimensions:
+                b["dimensions"] = dimensions
+                b["rowLimit"] = row_limit or 1000
+            return b
+
+        def run(b):
+            return _execute(service.searchanalytics().query(siteUrl=site_url, body=b))
+
+        (cur_total, prev_total, series, cur_pages, prev_pages, cur_queries, prev_queries) = await asyncio.gather(
+            run(body(cur_start, end, None)),
+            run(body(prev_start, prev_end, None)),
+            run(body(prev_start, end, ["date"], 2 * days)),
+            run(body(cur_start, end, ["page"])),
+            run(body(prev_start, prev_end, ["page"])),
+            run(body(cur_start, end, ["query"])),
+            run(body(prev_start, prev_end, ["query"])),
+        )
+
+        if not cur_total.get("rows") and not prev_total.get("rows"):
+            return f"No search data found for {site_url} between {fmt(prev_start)} and {fmt(end)}."
+
+        def totals(resp):
+            row = (resp.get("rows") or [{}])[0]
+            return {
+                "clicks": row.get("clicks", 0),
+                "impressions": row.get("impressions", 0),
+                "ctr": round(row.get("ctr", 0), 4),
+                "position": round(row.get("position", 0), 1),
+            }
+
+        cur, prev = totals(cur_total), totals(prev_total)
+
+        def pct(a, b):
+            return round((a - b) / b * 100, 1) if b else None
+
+        daily = [
+            {"date": r["keys"][0], "clicks": r.get("clicks", 0), "impressions": r.get("impressions", 0)}
+            for r in sorted(series.get("rows") or [], key=lambda r: r["keys"][0])
+        ]
+
+        losing_pages = _losers(cur_pages.get("rows") or [], prev_pages.get("rows") or [], 10)
+        losing_queries = _losers(cur_queries.get("rows") or [], prev_queries.get("rows") or [], 10)
+
+        to_inspect = [p["key"] for p in losing_pages[:inspect_top]]
+        index_check = []
+        if to_inspect:
+            semaphore = asyncio.Semaphore(_BATCH_INSPECTION_CONCURRENCY)
+
+            async def inspect(url):
+                async with semaphore:
+                    return await asyncio.to_thread(_inspect_single_url, site_url, url)
+
+            index_check = list(await asyncio.gather(*[inspect(u) for u in to_inspect]))
+
+        return json.dumps({
+            "site_url": site_url,
+            "current": {"start": fmt(cur_start), "end": fmt(end), "totals": cur},
+            "previous": {"start": fmt(prev_start), "end": fmt(prev_end), "totals": prev},
+            "change": {
+                "clicks": cur["clicks"] - prev["clicks"],
+                "clicks_pct": pct(cur["clicks"], prev["clicks"]),
+                "impressions": cur["impressions"] - prev["impressions"],
+                "impressions_pct": pct(cur["impressions"], prev["impressions"]),
+                "ctr": round(cur["ctr"] - prev["ctr"], 4),
+                "position": round(prev["position"] - cur["position"], 1),
+            },
+            "freshness": _freshness(settled, DATA_STATE, fmt(end)),
+            "step_down": _step_down(daily),
+            "top_losing_pages": losing_pages,
+            "top_losing_queries": losing_queries,
+            "coverage": {
+                "pages": _coverage(cur_pages.get("rows") or [], cur_total, ["page"]),
+                "queries": _coverage(cur_queries.get("rows") or [], cur_total, ["query"]),
+            },
+            "index_check": index_check,
+            "daily": daily,
+            "notes": (
+                "Positive position change means rankings improved. Losing pages and queries are "
+                "limited to the top 1,000 rows per window, and query rows exclude anonymized "
+                "queries (see coverage). Search Console only: for sessions or conversions, check "
+                "analytics separately."
+            ),
         })
     except Exception as e:
-        return f"Error retrieving page query data: {str(e)}"
+        if "404" in str(e):
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error diagnosing traffic drop: {str(e)}")
 
 @mcp.tool()
 async def list_sitemaps_enhanced(site_url: str, sitemap_index: str | None = None) -> str:
@@ -1514,8 +2108,8 @@ async def list_sitemaps_enhanced(site_url: str, sitemap_index: str | None = None
         })
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error retrieving sitemaps: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error retrieving sitemaps: {str(e)}")
 
 @mcp.tool()
 async def get_sitemap_details(site_url: str, sitemap_url: str) -> str:
@@ -1568,19 +2162,50 @@ async def get_sitemap_details(site_url: str, sitemap_url: str) -> str:
             "is_index": is_index,
         })
     except Exception as e:
-        return f"Error retrieving sitemap details: {str(e)}"
+        return _tool_error(f"Error retrieving sitemap details: {str(e)}")
 
 @mcp.tool()
-async def submit_sitemap(site_url: str, sitemap_url: str) -> str:
+async def submit_sitemap(site_url: str, sitemap_url: str, dry_run: bool = False, force: bool = False) -> str:
     """
     Submit a new sitemap or resubmit an existing one to Google.
+    A resubmit within 24 hours of the last successful submit is skipped, since Google
+    recrawls sitemaps on its own schedule; pass force=true to send it anyway.
     
     Args:
         site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/" or
                   "sc-domain:example.com"). Domain properties cover all subdomains — use the
                   domain property as site_url and filter by page to analyze a specific subdomain.
         sitemap_url: The full URL of the sitemap to submit
+        dry_run: Return the exact request without sending it. Call with dry_run=true first and
+                 confirm with the user before sending.
+        force: Resubmit even if this sitemap was submitted in the last 24 hours.
     """
+    args = {"site_url": site_url, "sitemap_url": sitemap_url, "force": force}
+    if not dry_run and not force:
+        last = _last_sitemap_submit(site_url, sitemap_url)
+        if last and datetime.now(timezone.utc) - last < RESUBMIT_WINDOW:
+            _log_write("submit_sitemap", args, "skipped")
+            return json.dumps({
+                "skipped": True,
+                "sitemap_url": sitemap_url,
+                "last_submitted": last.isoformat(),
+                "note": (
+                    "This sitemap was submitted less than 24 hours ago, so it was not resubmitted. "
+                    "Pass force=true to resubmit anyway."
+                ),
+            })
+    return await _guarded_write(
+        "submit_sitemap", args, dry_run, "PUT", _sitemap_path(site_url, sitemap_url),
+        lambda: _submit_sitemap(site_url, sitemap_url),
+        requires="write",
+        blocked_message=(
+            "Safety: submit_sitemap writes to your GSC account and needs the write scope. "
+            "Set GSC_ALLOW_WRITE=true (or GSC_ALLOW_DESTRUCTIVE=true) in your environment to enable it."
+        ),
+    )
+
+
+async def _submit_sitemap(site_url: str, sitemap_url: str):
     try:
         service = get_gsc_service()
         
@@ -1615,10 +2240,10 @@ async def submit_sitemap(site_url: str, sitemap_url: str) -> str:
             return f"Successfully submitted sitemap: {sitemap_url}\n\nGoogle will queue it for processing."
     
     except Exception as e:
-        return f"Error submitting sitemap: {str(e)}"
+        return _tool_error(f"Error submitting sitemap: {str(e)}")
 
 @mcp.tool()
-async def delete_sitemap(site_url: str, sitemap_url: str) -> str:
+async def delete_sitemap(site_url: str, sitemap_url: str, dry_run: bool = False) -> str:
     """
     Delete (unsubmit) a sitemap from Google Search Console.
     
@@ -1627,12 +2252,22 @@ async def delete_sitemap(site_url: str, sitemap_url: str) -> str:
                   "sc-domain:example.com"). Domain properties cover all subdomains — use the
                   domain property as site_url and filter by page to analyze a specific subdomain.
         sitemap_url: The full URL of the sitemap to delete
+        dry_run: Return the exact request without sending it. Call with dry_run=true first and
+                 confirm with the user before sending.
     """
-    if not ALLOW_DESTRUCTIVE:
-        return (
+    return await _guarded_write(
+        "delete_sitemap", {"site_url": site_url, "sitemap_url": sitemap_url}, dry_run,
+        "DELETE", _sitemap_path(site_url, sitemap_url),
+        lambda: _delete_sitemap(site_url, sitemap_url),
+        requires="destructive",
+        blocked_message=(
             "Safety: delete_sitemap permanently removes a sitemap from GSC. "
             "Set GSC_ALLOW_DESTRUCTIVE=true in your environment to enable add/delete tools."
-        )
+        ),
+    )
+
+
+async def _delete_sitemap(site_url: str, sitemap_url: str):
     try:
         service = get_gsc_service()
         
@@ -1641,7 +2276,7 @@ async def delete_sitemap(site_url: str, sitemap_url: str) -> str:
             await _execute(service.sitemaps().get(siteUrl=site_url, feedpath=sitemap_url))
         except Exception as e:
             if "404" in str(e):
-                return f"Sitemap not found: {sitemap_url}. It may have already been deleted or was never submitted."
+                return _tool_error(f"Sitemap not found: {sitemap_url}. It may have already been deleted or was never submitted.")
             else:
                 raise e
         
@@ -1651,10 +2286,17 @@ async def delete_sitemap(site_url: str, sitemap_url: str) -> str:
         return f"Successfully deleted sitemap: {sitemap_url}\n\nNote: This only removes the sitemap from Search Console. Any URLs already indexed will remain in Google's index."
     
     except Exception as e:
-        return f"Error deleting sitemap: {str(e)}"
+        return _tool_error(f"Error deleting sitemap: {str(e)}")
 
 @mcp.tool()
-async def manage_sitemaps(site_url: str, action: str, sitemap_url: str | None = None, sitemap_index: str | None = None) -> str:
+async def manage_sitemaps(
+    site_url: str,
+    action: str,
+    sitemap_url: str | None = None,
+    sitemap_index: str | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+) -> str:
     """
     All-in-one tool to manage sitemaps (list, get details, submit, delete).
     
@@ -1665,6 +2307,8 @@ async def manage_sitemaps(site_url: str, action: str, sitemap_url: str | None = 
         action: The action to perform (list, details, submit, delete)
         sitemap_url: The full URL of the sitemap (required for details, submit, delete)
         sitemap_index: Optional sitemap index URL for listing child sitemaps (only used with 'list' action)
+        dry_run: For submit and delete, return the exact request without sending it
+        force: For submit, resubmit even if the sitemap was submitted in the last 24 hours
     """
     try:
         # Validate inputs
@@ -1672,10 +2316,10 @@ async def manage_sitemaps(site_url: str, action: str, sitemap_url: str | None = 
         valid_actions = ["list", "details", "submit", "delete"]
         
         if action not in valid_actions:
-            return f"Invalid action: {action}. Please use one of: {', '.join(valid_actions)}"
+            return _tool_error(f"Invalid action: {action}. Please use one of: {', '.join(valid_actions)}")
         
         if action in ["details", "submit", "delete"] and not sitemap_url:
-            return f"The {action} action requires a sitemap_url parameter."
+            return _tool_error(f"The {action} action requires a sitemap_url parameter.")
         
         # Perform the requested action
         if action == "list":
@@ -1683,12 +2327,12 @@ async def manage_sitemaps(site_url: str, action: str, sitemap_url: str | None = 
         elif action == "details":
             return await get_sitemap_details(site_url, sitemap_url)
         elif action == "submit":
-            return await submit_sitemap(site_url, sitemap_url)
+            return await submit_sitemap(site_url, sitemap_url, dry_run=dry_run, force=force)
         elif action == "delete":
-            return await delete_sitemap(site_url, sitemap_url)
+            return await delete_sitemap(site_url, sitemap_url, dry_run=dry_run)
     
     except Exception as e:
-        return f"Error managing sitemaps: {str(e)}"
+        return _tool_error(f"Error managing sitemaps: {str(e)}")
 
 @mcp.tool()
 async def get_creator_info() -> str:
@@ -1727,35 +2371,28 @@ Amin combines technical SEO knowledge with programming skills to create innovati
 async def reauthenticate() -> str:
     """
     Perform a logout and new login sequence.
-    Deletes the current OAuth token file and triggers the browser authentication flow.
+    Triggers the browser authentication flow and replaces the current OAuth token file.
     Useful when you need to switch to a different Google account.
     """
     try:
-        # Delete existing token to force re-authentication
-        if os.path.exists(TOKEN_FILE):
-            os.remove(TOKEN_FILE)
-            token_deleted = True
-        else:
-            token_deleted = False
+        # The old token is only replaced once the new flow succeeds, so a missing
+        # secrets file or an abandoned browser login never loses a working session.
+        token_deleted = os.path.exists(TOKEN_FILE)
 
-        # Check if OAuth client secrets file exists
-        if not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
-            return (
+        if not GSC_OAUTH_CLIENT_SECRETS_JSON and not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
+            return _tool_error(
                 "Error: OAuth client secrets file not found. "
                 "Cannot start new authentication flow. "
                 "Please ensure client_secrets.json is present or set the "
-                "GSC_OAUTH_CLIENT_SECRETS_FILE environment variable."
+                "GSC_OAUTH_CLIENT_SECRETS_FILE (or GSC_OAUTH_CLIENT_SECRETS) environment variable."
             )
 
         # Trigger new OAuth flow — opens a browser window on the local machine.
         # run_local_server() works on macOS even from an MCP subprocess because
         # macOS can open browsers via webbrowser.open() regardless of TTY state.
-        flow = InstalledAppFlow.from_client_secrets_file(OAUTH_CLIENT_SECRETS_FILE, SCOPES)
+        flow = _make_oauth_flow()
         creds = flow.run_local_server(port=0)
-
-        # Save the new credentials for future use
-        with open(TOKEN_FILE, "w") as token:
-            token.write(creds.to_json())
+        _write_token(creds)
 
         msg = "Successfully authenticated with a new Google account."
         if token_deleted:
@@ -1763,7 +2400,10 @@ async def reauthenticate() -> str:
         return msg
 
     except Exception as e:
-        return f"Error during reauthentication: {str(e)}"
+        return _tool_error(f"Error during reauthentication: {str(e)}")
+
+
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
 def main():
@@ -1779,16 +2419,25 @@ def main():
         mcp.run(transport="stdio")
     elif transport in {"sse", "http"}:
         # mcp SDK >= 1.27 removed the host/port kwargs from run() (they must be
-        # set on mcp.settings instead) and enabled DNS-rebinding protection with
-        # a Host allowlist of localhost only — which 421s the remote/Docker
-        # binding the operator explicitly opted into via MCP_HOST. Disable that
-        # check for the documented remote path. See issues #30 and #33.
+        # set on mcp.settings instead) and enables DNS-rebinding protection with
+        # a localhost-only Host allowlist. That allowlist is right for a loopback
+        # bind and stops a malicious web page from reaching the server through
+        # the user's browser (issue #68), so it stays on. A non-loopback MCP_HOST
+        # would get 421 for every request, so the check is turned off only for
+        # the remote/Docker binding the operator opted into (issues #30, #33).
         mcp.settings.host = host
         mcp.settings.port = port
-        try:
-            mcp.settings.transport_security.enable_dns_rebinding_protection = False
-        except Exception:
-            pass
+        if host not in _LOOPBACK_HOSTS:
+            logging.warning(
+                "MCP_HOST=%s is not a loopback address: DNS-rebinding protection is off and "
+                "the server has no authentication. Anyone who can reach this port can read "
+                "your Search Console data. Put it behind an authenticating proxy or a firewall.",
+                host,
+            )
+            try:
+                mcp.settings.transport_security.enable_dns_rebinding_protection = False
+            except Exception:
+                pass
         mcp.run(transport="sse")
     else:
         raise ValueError(

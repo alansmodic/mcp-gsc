@@ -9,12 +9,15 @@ A Model Context Protocol (MCP) server that connects [Google Search Console](http
 
 ## What's New
 
-### [0.4.2] — November 2026
-- **Read-only OAuth tokens work again, and a failed refresh no longer deletes your token** — the server now requests only the scope it needs (read-only by default, write only when `GSC_ALLOW_DESTRUCTIVE=true`) and loads existing tokens with their granted scope, so a `webmasters.readonly` token refreshes instead of being rejected. A transient refresh failure keeps your token file instead of silently deleting it. Thanks [@christian-fastcorp](https://github.com/christian-fastcorp). (#56)
-- **Tools no longer block the event loop** — blocking Search Console API calls now run in a worker thread, so a slow request no longer stalls every other in-flight tool call. Thanks [@kuldiph](https://github.com/kuldiph). (#52)
-- **`get_advanced_search_analytics` pagination fixed when capped** — requesting more than 25,000 rows no longer drops the next page; `has_more`/`next_start_row` use the effective (capped) limit. Thanks [@dajiaohuang](https://github.com/dajiaohuang). (#62)
-- **Optional tool arguments accept an explicit `null`** — nine `str | None` parameters now validate when a client sends the advertised `null` default. Thanks [@vishalhabib99](https://github.com/vishalhabib99). (#58)
-- **Raised the `mcp[cli]` floor to `>=1.27.2`** (kept the `<2.0.0` cap) to clear four published SDK advisories. Thanks [@prateekparshwa](https://github.com/prateekparshwa). (#40)
+### [0.5.0] — December 2026
+- **Totals and data freshness in analytics results.** Results now include `coverage`, the property total for the same dates and filters next to what the returned rows add up to, and `freshness`, the last day Google has finished processing. See [Available Tools](#available-tools).
+- **New `diagnose_traffic_drop` tool:** one call returns the change in totals, the day clicks stepped down, the top losing pages and queries, and an index check on the biggest losers.
+- **Claude Desktop one-click install:** download the `.mcpb` file from the [latest release](https://github.com/AminForou/mcp-gsc/releases/latest) and double-click it. See [Step 2](#claude-desktop-one-click-install).
+- **Write tool options:** `dry_run` previews any write without sending it, each attempt is logged to `writes.log`, a sitemap submitted in the last 24 hours is not resubmitted unless you pass `force`, and the new `GSC_ALLOW_WRITE=true` enables sitemap submits without the delete tools. Thanks [@erickOz](https://github.com/erickOz). (#71)
+- **More ways to pass credentials:** `GSC_CREDENTIALS` and `GSC_OAUTH_CLIENT_SECRETS` accept the JSON itself instead of a path, and `GSC_CREDENTIALS_PATH` accepts keyless impersonation files. Thanks [@rozsazoltan](https://github.com/rozsazoltan) and [@erickOz](https://github.com/erickOz). (#63, #65, #66, #67, #72)
+- **Security fixes:** the OAuth token is now readable by your user only, and the HTTP transport keeps DNS-rebinding protection on when bound to localhost. Thanks [@pzr21](https://github.com/pzr21). (#68, #70)
+- **Bug fixes** in `compare_search_periods`, `check_indexing_issues`, `get_performance_overview`, `get_sitemaps`, and `get_search_by_page_query`. Thanks [@michsko544](https://github.com/michsko544). (#74 to #79)
+- **Behavior changes:** `submit_sitemap` now needs `GSC_ALLOW_WRITE=true` (or `GSC_ALLOW_DESTRUCTIVE=true`). `get_sitemaps` renames `indexed_urls` to `submitted_urls`. See the [Changelog](#changelog) for details.
 
 See the full version history in the [Changelog](#changelog) below.
 
@@ -57,6 +60,7 @@ See the full version history in the [Changelog](#changelog) below.
 | `compare_search_periods` | Compare performance between two time periods | Site URL, two date ranges |
 | `get_search_by_page_query` | Search terms driving traffic to a specific page | Site URL, page URL |
 | `get_advanced_search_analytics` | Analytics with filters by country, device, query, page | Site URL |
+| `diagnose_traffic_drop` | One-call drop diagnosis: totals change, the day clicks stepped down, top losing pages and queries, index check on the biggest losers | Site URL |
 | `inspect_url_enhanced` | Detailed crawl/index status for a URL | Site URL, page URL |
 | `batch_url_inspection` | Inspect up to 10 URLs at once | Site URL, list of URLs |
 | `check_indexing_issues` | Check multiple URLs for indexing problems | Site URL, list of URLs |
@@ -65,7 +69,12 @@ See the full version history in the [Changelog](#changelog) below.
 | `manage_sitemaps` | Submit or delete sitemaps | Site URL, action |
 | `reauthenticate` | Re-run the OAuth browser login (switch accounts) | Nothing |
 
-*Ask your AI assistant to "call get_capabilities" for the full list of all 20 tools.*
+*Ask your AI assistant to "call get_capabilities" for the full list of all 22 tools.*
+
+Analytics results also include two context fields:
+
+- **`coverage`:** the total for the same dates and filters, and the share of it the returned rows carry. Google leaves anonymized queries out of the rows and limits how many rows a query returns, so the rows can add up to less than the total.
+- **`freshness`:** `settled_through` (the last day Google has finished processing) and whether the window includes partial days. `compare_search_periods` adds a warning when only one period includes partial days.
 
 ---
 
@@ -93,6 +102,8 @@ You need credentials before configuring any client. Pick one method:
 
 On first use, a browser window will open asking you to sign in to your Google account. After that, the token is saved and no browser interaction is needed again.
 
+Clients that inline file contents (`{file:...}`, e.g. OpenCode) pass the same JSON through `GSC_OAUTH_CLIENT_SECRETS` instead of a path.
+
 #### Option B — Service Account (For automation or team use)
 
 1. Go to [Google Cloud Console](https://console.cloud.google.com/) and create or select a project
@@ -115,6 +126,14 @@ On first use, a browser window will open asking you to sign in to your Google ac
 ---
 
 ### Step 2 — Installation
+
+#### Claude Desktop: one-click install
+
+1. Download `mcp-search-console-<version>.mcpb` from the [latest release](https://github.com/AminForou/mcp-gsc/releases/latest).
+2. Double-click it (or drag it into Claude Desktop, under **Settings > Extensions**).
+3. In the install dialog, choose your OAuth client secrets file from Step 1, or a service account key. Leave **Allow add/delete tools** off unless you need them.
+
+Claude Desktop installs the Python dependencies for you. On first use a browser window opens for Google sign-in. Using another client (Cursor, Claude Code, Windsurf)? Use Option A below.
 
 #### Option A — uvx (Recommended)
 
@@ -315,11 +334,15 @@ If you see your properties — it's working. If not, ask: **"Call get_capabiliti
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `GSC_OAUTH_CLIENT_SECRETS_FILE` | OAuth only | — | Absolute path to your OAuth client secrets JSON. Always required when using `uvx`. |
+| `GSC_OAUTH_CLIENT_SECRETS` | OAuth only | — | OAuth client secrets JSON, supplied via file substitution: `{file:~/Documents/client_secrets.json}`. Needs client support. |
+| `GSC_OAUTH_CLIENT_SECRETS_FILE` | OAuth only | — | Absolute path to your OAuth client secrets JSON. Always required when using `uvx`. `GSC_OAUTH_CLIENT_SECRETS` wins when both are set. |
 | `GSC_CREDENTIALS_PATH` | Service account only | — | Absolute path to your service account JSON key. Always required when using `uvx`. |
+| `GSC_CREDENTIALS` | No | — | The service account JSON key itself instead of a path, for clients that can inline a file (e.g. OpenCode's `{file:...}`). Wins over `GSC_CREDENTIALS_PATH` when both are set |
 | `GSC_SKIP_OAUTH` | No | `false` | Set to `"true"` to force service account auth and skip OAuth entirely |
 | `GSC_DATA_STATE` | No | `"all"` | `"all"` matches the GSC dashboard. `"final"` returns only confirmed data (2–3 day lag). |
 | `GSC_ALLOW_DESTRUCTIVE` | No | `false` | Set to `"true"` to enable add/delete site and delete sitemap tools |
+| `GSC_ALLOW_WRITE` | No | `false` | Set to `"true"` to enable `submit_sitemap` (requests the write scope) without enabling the add/delete tools. Implied by `GSC_ALLOW_DESTRUCTIVE=true` |
+| `GSC_CREDENTIALS_PATH` file types | — | — | Besides service account keys, accepts any credentials file google-auth can load, e.g. the `impersonated_service_account` file written by `gcloud auth application-default login --impersonate-service-account=SA_EMAIL`. Useful when your organization blocks key creation (`iam.disableServiceAccountKeyCreation`) |
 
 ---
 
@@ -394,6 +417,8 @@ Make sure you are using the **absolute path** to your credentials file — not a
 client_secrets.json                              ❌
 ```
 
+If your client substitutes `{file:...}` with the file contents, pass the JSON through `GSC_OAUTH_CLIENT_SECRETS` instead of `GSC_OAUTH_CLIENT_SECRETS_FILE`.
+
 ### MCP only works in Claude Desktop app, not the website
 
 The MCP server runs locally on your machine. It only works in the **Claude Desktop app** (downloaded from [claude.ai/download](https://claude.ai/download)), not in the claude.ai browser interface.
@@ -406,13 +431,29 @@ The MCP server runs locally on your machine. It only works in the **Claude Deskt
 
 ---
 
-## Safety: Destructive Operations
+## Safety: Write and Destructive Operations
 
-By default, `add_site`, `delete_site`, and `delete_sitemap` are disabled. To enable them:
+By default the server is read-only: it requests the `webmasters.readonly` scope and every tool that changes Search Console is disabled.
+
+To submit sitemaps without enabling anything that deletes, set:
+
+```json
+"GSC_ALLOW_WRITE": "true"
+```
+
+To also enable `add_site`, `delete_site`, and `delete_sitemap` (this implies `GSC_ALLOW_WRITE`):
 
 ```json
 "GSC_ALLOW_DESTRUCTIVE": "true"
 ```
+
+Turning either flag on switches the server to the write scope, so you will be asked to sign in again once.
+
+Every tool that changes Search Console (`add_site`, `delete_site`, `submit_sitemap`, `delete_sitemap`, and `manage_sitemaps` submit/delete) also has these safeguards:
+
+- **Dry run:** pass `dry_run: true` to get the exact request (HTTP method and URL) without sending it. It works even when writes are disabled, so the assistant can show you the change before you turn them on.
+- **Write log:** every attempt (sent, dry run, blocked, skipped, or failed) is appended as one JSON line to `writes.log`, in the same folder as `token.json` (`~/Library/Application Support/mcp-gsc/` on macOS, `~/.config/mcp-gsc/` on Linux, `%LOCALAPPDATA%\mcp-gsc\mcp-gsc\` on Windows, or `GSC_CONFIG_DIR`).
+- **No repeat sitemap submits:** submitting the same sitemap again within 24 hours of a successful submit is skipped with a note, since Google recrawls on its own schedule. Pass `force: true` to send it anyway.
 
 ---
 
@@ -431,6 +472,8 @@ MCP_TRANSPORT=sse MCP_HOST=0.0.0.0 MCP_PORT=3001 python gsc_server.py
 | `MCP_TRANSPORT` | `stdio` | Set to `sse` for network/remote use |
 | `MCP_HOST` | `127.0.0.1` | Host to bind |
 | `MCP_PORT` | `3001` | Port to bind |
+
+> **Warning:** the HTTP transport has no authentication. With the default `MCP_HOST=127.0.0.1`, DNS-rebinding protection stays on, so web pages you visit cannot reach the server through your browser. Binding any other address (such as `0.0.0.0`) turns that protection off and lets anyone who can reach the port read your Search Console data, and use any write tools you have enabled. Only do this behind a firewall or an authenticating reverse proxy.
 
 ### Docker
 
@@ -472,6 +515,40 @@ MIT License. See the [LICENSE](LICENSE) file for details.
 ---
 
 ## Changelog
+
+### [0.5.0] — December 2026
+
+New:
+- Analytics tools (`get_search_analytics`, `get_advanced_search_analytics`, `get_search_by_page_query`) return `coverage`: the total for the same dates and filters, from a query without dimensions, and the share of it the returned rows carry.
+- `get_search_analytics`, `get_advanced_search_analytics`, `get_search_by_page_query`, `get_performance_overview`, and `compare_search_periods` return `freshness`: `settled_through` (the last day Google has finished processing) and whether the window includes partial days. `compare_search_periods` warns when only one period includes partial days.
+- New `diagnose_traffic_drop` tool: compares the last `days` with the window before, finds the day clicks stepped down, lists the top losing pages and queries, and inspects the biggest losing pages.
+- Claude Desktop extension (`.mcpb`), attached to each GitHub release.
+- Write tools (`add_site`, `delete_site`, `submit_sitemap`, `delete_sitemap`, `manage_sitemaps`) take `dry_run`, which returns the exact request without sending it. Every attempt is appended to `writes.log` next to `token.json`. Submitting the same sitemap again within 24 hours is skipped unless `force=true`.
+- `GSC_ALLOW_WRITE=true` enables `submit_sitemap` and requests the write scope without enabling `add_site`, `delete_site`, or `delete_sitemap`. `GSC_ALLOW_DESTRUCTIVE=true` still enables everything. The Claude Desktop extension has a matching toggle. (#71; thanks [@erickOz](https://github.com/erickOz))
+- `GSC_CREDENTIALS` takes a service account JSON key directly, for clients that can inline a file (such as OpenCode's `{file:...}`). It wins over `GSC_CREDENTIALS_PATH`. (Fixes #63 via #65; thanks [@rozsazoltan](https://github.com/rozsazoltan))
+- `GSC_OAUTH_CLIENT_SECRETS` takes the OAuth client secrets JSON directly. (Fixes #66 via #67; thanks [@rozsazoltan](https://github.com/rozsazoltan))
+- `GSC_CREDENTIALS_PATH` accepts any credentials file google-auth can load, such as the keyless `impersonated_service_account` file from `gcloud auth application-default login --impersonate-service-account`. Useful when your organization blocks service account keys. (#72; thanks [@erickOz](https://github.com/erickOz); partly addresses #37)
+
+Security:
+- `token.json` is written as `0600` (owner only), atomically, and tokens left world-readable by older versions are tightened at startup. The default config folder is `0700` and `writes.log` is `0600`. (Fixes #70; thanks [@pzr21](https://github.com/pzr21))
+- With `MCP_TRANSPORT=sse`, DNS-rebinding protection now stays on when `MCP_HOST` is a loopback address, so a web page cannot reach the server through your browser. It is turned off only for other hosts, with a startup warning. The README now says the HTTP transport has no authentication. (Fixes #68; thanks [@pzr21](https://github.com/pzr21))
+- Error messages about a bad credential path are shortened, so a whole JSON key passed by mistake is not echoed into client logs. (#64; thanks [@rozsazoltan](https://github.com/rozsazoltan))
+
+Fixes:
+- `compare_search_periods`: an item missing from one period has a `null` position there and a `null` `position_diff`, instead of a placeholder position of 0 that turned dropped queries into ranking gains. Each item has a `status` (`both`, `new`, or `lost`). (Fixes #79; thanks [@michsko544](https://github.com/michsko544))
+- `compare_search_periods` reads up to 25,000 rows per period (was 1,000) and reports `rows_capped` for each. Items missing from a period that hit the limit are counted in `beyond_row_limit_items` and kept out of the ranking, since their change is unknown. (Fixes #76; thanks [@michsko544](https://github.com/michsko544))
+- `check_indexing_issues`: URLs that could not be inspected (quota, permission, or timeout errors) go to a new `inspection_failed` list and count, instead of being reported as not indexed. (Fixes #77; thanks [@michsko544](https://github.com/michsko544))
+- `get_performance_overview`: the daily trend no longer drops the last day. The date range is inclusive, so it now asks for `days + 1` rows. (Fixes #75; thanks [@michsko544](https://github.com/michsko544))
+- `get_search_by_page_query`: totals come from a query for the whole page instead of a sum of the returned rows, and a page whose queries are all anonymized returns those totals with empty `rows` and a note, instead of "no data". (Fixes #78; thanks [@michsko544](https://github.com/michsko544))
+
+Breaking:
+- `submit_sitemap` (and `manage_sitemaps` submit) now return an error unless `GSC_ALLOW_WRITE=true` or `GSC_ALLOW_DESTRUCTIVE=true`. Before, it was allowed without a flag but failed with a 403 on the default read-only scope.
+- `get_sitemaps` renames `indexed_urls` to `submitted_urls`. The value was always the number of URLs submitted in the sitemap, not the number indexed. (Fixes #74; thanks [@michsko544](https://github.com/michsko544))
+
+### [0.4.3] — December 2026
+- Tool failures now return an MCP result with `isError: true` instead of a successful result whose text starts with "Error". The hand-written message is kept as is (no `Error executing tool <name>:` prefix). This covers API errors, 404 property guidance, invalid arguments, the URL batch limit, and the destructive-tool safety guard. Empty results ("no rows", "no sitemaps") stay successful. (Fixes #53; thanks [@kuldiph](https://github.com/kuldiph))
+- `reauthenticate` no longer deletes the token before the new sign-in. It used to remove `token.json` first, so a missing OAuth client secrets file or an abandoned browser login left the user signed out. The token is now overwritten only after the flow succeeds.
+- The test suite now uses a temporary `GSC_CONFIG_DIR`. Previously the `reauthenticate` error test deleted the developer's real token file on every run.
 
 ### [0.4.2] — November 2026
 - Fixed OAuth for read-only tokens: the server now requests only the scope the enabled tools need (`webmasters.readonly` by default, the write scope only when `GSC_ALLOW_DESTRUCTIVE=true`) and loads an existing token with its granted scope, so a `webmasters.readonly` token refreshes instead of failing with `invalid_scope`. A failed refresh (or an unreadable token file) no longer deletes the token file — a transient error must not destroy a working credential. (Fixes #56; thanks [@christian-fastcorp](https://github.com/christian-fastcorp))
@@ -525,6 +602,6 @@ MIT License. See the [LICENSE](LICENSE) file for details.
 - Flexible `row_limit` parameter (up to 500)
 - Multi-dimension filtering for advanced analytics
 
-### [0.1.0] — Initial release
+### [0.1.0] — March 2025
 - 19 tools covering property management, search analytics, URL inspection, and sitemap management
 - OAuth and service account authentication
